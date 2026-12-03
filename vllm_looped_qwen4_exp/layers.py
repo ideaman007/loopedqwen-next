@@ -252,6 +252,18 @@ def fold_lora_pair_tp(
     return a_t, b_t
 
 
+# Attributes a wrapper must not forward to the wrapped vLLM layer through `__getattr__`.
+#   * `quant_method`: vLLM would treat the wrapper as a second quantized layer.
+#   * `b12x_preparation_provider`: vLLM's b12x warm-up (`collect_b12x_units`) walks
+#     `model.modules()` and asks every module that exposes a provider for its preparation
+#     requests, named after the layer (`b12x_layer_name`). The wrapped layer is itself a
+#     submodule (`self.base`) and is visited on its own, so forwarding the provider made each
+#     wrapper emit a second request with the same name (for the same, shared plan), and stock
+#     vLLM refuses to start with "conflicting b12x preparation request names". Only the base
+#     layer runs the GEMM, so it alone declares and owns the plan.
+_NO_FORWARD_ATTRS = frozenset({"quant_method", "b12x_preparation_provider"})
+
+
 class SlicedLoRALinear(nn.Module):
     """Wraps a frozen `vLLM` linear (`ColumnParallel`, `MergedColumnParallel`, `QKVParallel`, `RowParallel`)
     and adds pre-folded BF16 low-rank deltas onto exact output column slices `[start:end]`.
@@ -325,7 +337,7 @@ class SlicedLoRALinear(nn.Module):
         try:
             return super().__getattr__(name)
         except AttributeError:
-            if name == "quant_method":
+            if name in _NO_FORWARD_ATTRS:
                 raise AttributeError(name)
             return getattr(self.base, name)
 
