@@ -121,13 +121,13 @@ BF16_REL_TOL = 2.0 ** -6
 FP32_REL_TOL = 1e-5
 
 
-def _mixer_pair(layer_ids, tensors, *, fused: bool):
+def _mixer_pair(layer_ids, tensors, *, fused: bool, drm: bool = False):
     mixers = nn.ModuleDict({str(l): L.PreFoldedGroupedCrossPassMixer(HC, HID, RANK) for l in layer_ids})
     group = None
     if fused:
         group = L.FusedCrossPassMixerGroup(layer_ids, [mixers[str(l)] for l in layer_ids])
     for l in layer_ids:
-        mixers[str(l)].load_from_ckpt(tensors, layer_idx=l, p_idx=0, rem_idx=1)
+        mixers[str(l)].load_from_ckpt(tensors, layer_idx=l, p_idx=0, rem_idx=1, delta_rms_match=drm)
     return mixers, group
 
 
@@ -139,13 +139,14 @@ def _run_mixers(mixers, group, layer_ids, x, s_prev):
     return x
 
 
+@pytest.mark.parametrize("drm", [False, True], ids=["plain", "delta_rms_match"])
 @pytest.mark.parametrize("dtype,tol", [(torch.float32, FP32_REL_TOL), (torch.bfloat16, BF16_REL_TOL)])
-def test_fused_mixer_group_matches_reference(dtype, tol):
+def test_fused_mixer_group_matches_reference(dtype, tol, drm):
     gen = torch.Generator().manual_seed(1)
     lids = list(range(16, 32))
     tensors = make_mixer_tensors(lids, gen)
-    ref, _ = _mixer_pair(lids, tensors, fused=False)
-    fus, grp = _mixer_pair(lids, tensors, fused=True)
+    ref, _ = _mixer_pair(lids, tensors, fused=False, drm=drm)
+    fus, grp = _mixer_pair(lids, tensors, fused=True, drm=drm)
     x = _rand(2, 17, STREAM, gen=gen).to(dtype)
     s_prev = _rand(2, 17, STREAM, scale=3.0, gen=gen).to(dtype)
     y_ref = _run_mixers(ref, None, lids, x, s_prev)
@@ -193,16 +194,17 @@ def make_entry_tensors(gen):
     return t
 
 
+@pytest.mark.parametrize("drm", [False, True], ids=["plain", "delta_rms_match"])
 @pytest.mark.parametrize("s_hat_mode", ["mul_ref_rms", "rms_match"])
 @pytest.mark.parametrize("dtype,tol", [(torch.float32, FP32_REL_TOL), (torch.bfloat16, BF16_REL_TOL)])
-def test_folded_entry_matches_reference(s_hat_mode, dtype, tol):
+def test_folded_entry_matches_reference(s_hat_mode, dtype, tol, drm):
     gen = torch.Generator().manual_seed(3)
     tensors = make_entry_tensors(gen)
     ref = L.PreFoldedFourStreamEntry(HC, HID, RANK, s_hat_mode=s_hat_mode)
     fol = L.PreFoldedFourStreamEntry(HC, HID, RANK, s_hat_mode=s_hat_mode)
     fol.enable_folding_()
     for e in (ref, fol):
-        e.load_from_ckpt(tensors, p_idx=0, rem_idx=1)
+        e.load_from_ckpt(tensors, p_idx=0, rem_idx=1, delta_rms_match=drm)
     anchor = _rand(2, 13, STREAM, gen=gen).to(dtype)
     s_prev = _rand(2, 13, STREAM, scale=4.0, gen=gen).to(dtype)
     y_ref, y_fol = ref(anchor, s_prev), fol(anchor, s_prev)
@@ -211,7 +213,7 @@ def test_folded_entry_matches_reference(s_hat_mode, dtype, tol):
     # Hot reload with a different slot keeps the folded layout consistent.
     t2 = make_entry_tensors(gen)
     for e in (ref, fol):
-        e.load_from_ckpt(t2, p_idx=1, rem_idx=0)
+        e.load_from_ckpt(t2, p_idx=1, rem_idx=0, delta_rms_match=not drm)
     assert _rel_err(fol(anchor, s_prev), ref(anchor, s_prev)) < tol
 
 

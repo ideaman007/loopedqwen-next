@@ -125,7 +125,8 @@ def make_adapter(gen: torch.Generator):
     return t
 
 
-def build(adapter, *, fast: bool, num_passes: int = 2, mixer_source: str = "core_exit", seed: int = 5, merge=None):
+def build(adapter, *, fast: bool, num_passes: int = 2, mixer_source: str = "core_exit", seed: int = 5, merge=None,
+          delta_rms_match: bool = False, control_t1: bool = False):
     gen = torch.Generator().manual_seed(seed)
     base = nn.ModuleList([TinyDecoderLayer(gen) for _ in range(N_LAYERS)])
     extra = [
@@ -154,6 +155,8 @@ def build(adapter, *, fast: bool, num_passes: int = 2, mixer_source: str = "core
         loop_cd_omega=0.0,
         loop_cd_ref="prev",
         loop_cd_rms_mode="global",
+        delta_rms_match=delta_rms_match,
+        control_t1=control_t1,
     )
     flags = {f: fast for f in FAST_PATH_FLAGS if any(f == fld.name for fld in dataclasses.fields(rcfg))}
     if merge is not None and "merge_coda_lora" in flags:
@@ -279,3 +282,27 @@ def test_coda_merge_is_off_for_direct_users_and_on_for_serving(monkeypatch):
         monkeypatch.setenv(k, "0")
     rc = resolve_vllm_loop_config(cfg)
     assert (rc.fused_mixers, rc.fused_entry, rc.stacked_lora, rc.merge_coda_lora) == (False, False, False, False)
+
+
+@pytest.mark.parametrize("delta_rms_match", [False, True])
+def test_controller_delta_rms_match(delta_rms_match):
+    """v4 `delta_rms_match` rescales mixer / entry deltas after the up-projection; the gate can't be folded."""
+    adapter = make_adapter(torch.Generator().manual_seed(41))
+    h = torch.randn(2, 9, STREAM, generator=torch.Generator().manual_seed(42))
+    with torch.no_grad():
+        ref = build(adapter, fast=False, delta_rms_match=delta_rms_match).float()
+        opt = build(adapter, fast=True, merge=False, delta_rms_match=delta_rms_match).float()
+        err = _rel_err(run(opt, h), run(ref, h))
+    assert err < 1e-4, err
+
+
+def test_controller_control_t1_merges_coda_and_matches():
+    """`control_t1` (single pass + core and coda LoRAs on the base layers)."""
+    adapter = make_adapter(torch.Generator().manual_seed(51))
+    h = torch.randn(5, STREAM, generator=torch.Generator().manual_seed(52)).to(torch.bfloat16)
+    ref = build(adapter, fast=False, num_passes=1, control_t1=True)
+    opt = build(adapter, fast=True, num_passes=1, control_t1=True)
+    assert opt._coda_merged
+    with torch.no_grad():
+        err = _rel_err(run(opt, h), run(ref, h))
+    assert err < 2.0**-5, err
