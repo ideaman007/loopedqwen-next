@@ -96,6 +96,15 @@ class PreFoldedFourStreamEntry(nn.Module):
         self.register_buffer("gs_tanh", torch.zeros(self.hc_count, self.hidden_size, dtype=torch.float32))
         self.register_buffer("gm_eff", torch.zeros(self.hc_count, self.hidden_size, dtype=torch.float32))
         self.register_buffer("rms_flag", torch.zeros(1, dtype=torch.float32))
+        # When folded, the `norm_a` half of `entry_a_t` holds `diag(1 + w_a) @ A_a^T` and, unless the delta is
+        # RMS-matched (`delta_rms_match`), `entry_b_t` holds `B^T * gm_eff`, so the forward skips the
+        # `[.., 2 * stream_dim]` concat and the weighted `norm_a`.
+        self.folded = False
+        self._g_folded = False
+
+    def enable_folding_(self) -> None:
+        """Switch to the folded layout. Call BEFORE `load_from_ckpt`."""
+        self.folded = True
 
     @torch.no_grad()
     def load_from_ckpt(
@@ -124,8 +133,16 @@ class PreFoldedFourStreamEntry(nn.Module):
         self.gs_tanh.copy_(torch.tanh(gs))
         self.gm_eff.copy_(torch.tanh(gm) if delta_rms_match else gm)
         self.rms_flag.fill_(1.0 if delta_rms_match else 0.0)
+        self._g_folded = False
+        if self.folded:
+            self.entry_a_t[self.stream_dim :].mul_(self.norm_a.one_plus_w.reshape(-1, 1))
+            if not delta_rms_match:
+                self.entry_b_t.mul_(self.gm_eff.reshape(1, -1))
+                self._g_folded = True
 
     def forward(self, anchor: torch.Tensor, s_prev: torch.Tensor) -> torch.Tensor:
+        if self.folded:
+            return self._forward_folded(anchor, s_prev)
         orig_dtype = anchor.dtype
         prefix = anchor.shape[:-1]
         af = anchor.reshape(*prefix, self.hc_count, self.hidden_size).float()
@@ -142,6 +159,29 @@ class PreFoldedFourStreamEntry(nn.Module):
         delta_eff = delta4 + self.rms_flag * (delta_matched - delta4)
         out4 = af + self.gs_tanh * (s_hat - af) + self.gm_eff * delta_eff
         return out4.flatten(-2).to(orig_dtype)
+
+    def _forward_folded(self, anchor: torch.Tensor, s_prev: torch.Tensor) -> torch.Tensor:
+        orig_dtype = anchor.dtype
+        prefix = anchor.shape[:-1]
+        eps = self.norm_s.eps
+        af = anchor.reshape(-1, self.hc_count, self.hidden_size).float()
+        ns = self.norm_s(s_prev.reshape(-1, self.hc_count, self.hidden_size))
+        ms_a = torch.mean(af * af, dim=-1, keepdim=True) + eps
+        if self.s_hat_mode == "mul_ref_rms":
+            s_hat = ns * torch.sqrt(ms_a)
+        else:
+            s_hat = rms_match_fp32(ns, af, eps=eps)
+        # `cat([ns, na]) @ A == ns @ A_s + (af * rsqrt(ms_a)) @ (diag(1 + w_a) @ A_a)`
+        h = ns.flatten(-2) @ self.entry_a_t[: self.stream_dim]
+        h.addmm_((af * torch.rsqrt(ms_a)).flatten(-2), self.entry_a_t[self.stream_dim :])
+        out = torch.lerp(af, s_hat, self.gs_tanh).flatten(-2)
+        if self._g_folded:
+            out.addmm_(h, self.entry_b_t)  # `entry_b_t` already carries `gm_eff`
+        else:
+            # `delta_rms_match`: match each stream's delta RMS to the anchor before the gate (not foldable).
+            delta4 = rms_match_fp32((h @ self.entry_b_t).reshape_as(af), af, eps=eps)
+            out += (self.gm_eff * delta4).flatten(-2)
+        return out.reshape(*prefix, self.stream_dim).to(orig_dtype)
 
 
 class PreFoldedGroupedCrossPassMixer(nn.Module):

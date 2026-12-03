@@ -176,6 +176,16 @@ def build(adapter, *, fast: bool, num_passes: int = 2, mixer_source: str = "core
     return ctrl
 
 
+def assert_fast_paths_active(ctrl):
+    rc = ctrl.rcfg
+    if getattr(rc, "fused_mixers", False):
+        mixers = [m for md in ctrl.mixers for m in md.values()]
+        assert mixers and all(m.folded for m in mixers)
+        assert (ctrl.mixer_groups is not None) == (rc.mixer_source == "core_exit")
+    if getattr(rc, "fused_entry", False):
+        assert all(e.folded for e in ctrl.entries)
+
+
 def run(ctrl, h):
     return ctrl.run_recurrent_trunk(h, lambda layer, x, lid: layer(x))
 
@@ -188,11 +198,18 @@ def _rel_err(a, b):
 def test_controller_fast_paths_match_reference(mixer_source):
     adapter = make_adapter(torch.Generator().manual_seed(11))
     h = (torch.randn(3, 11, STREAM, generator=torch.Generator().manual_seed(12))).to(torch.bfloat16)
+    ctrl_opt = build(adapter, fast=True, mixer_source=mixer_source)
+    assert_fast_paths_active(ctrl_opt)
     with torch.no_grad():
         ref = run(build(adapter, fast=False, mixer_source=mixer_source), h)
-        opt = run(build(adapter, fast=True, mixer_source=mixer_source), h)
+        opt = run(ctrl_opt, h)
         # Same model run fully in fp32 (reference path) = rounding-free yardstick for the bf16 error.
         ref32 = build(adapter, fast=False, mixer_source=mixer_source).float()
+        # In fp32 the optimized path differs from the reference only by fp32 rounding.
+        opt32 = build(adapter, fast=True, mixer_source=mixer_source).float()
+        err32 = _rel_err(run(opt32, h.float()), run(ref32, h.float()))
+    print(f"\n[{mixer_source}] fp32 optimized vs fp32 reference: {err32:.3e}")
+    assert err32 < 1e-4, err32
     assert opt.shape == ref.shape and opt.dtype == ref.dtype
     err = _rel_err(opt, ref)
     print(f"\n[{mixer_source}] max rel diff optimized vs reference: {err:.3e}")
