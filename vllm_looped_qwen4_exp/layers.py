@@ -18,6 +18,20 @@ from torch import nn
 RMS_EPS = 1e-6
 
 
+def env_flag(name: str, default: bool = True) -> bool:
+    """Read an on/off switch from the environment (`0/false/no/off` disable, anything else enables)."""
+    raw = os.environ.get(name, "").strip().lower()
+    if not raw:
+        return default
+    return raw not in ("0", "false", "no", "off")
+
+
+def rms_normalize_fp32(x4: torch.Tensor, eps: float = RMS_EPS) -> torch.Tensor:
+    """`x * rsqrt(mean(x^2) + eps)` over the last dim in fp32, without the `(1 + w)` weight."""
+    xf = x4.float()
+    return xf * torch.rsqrt(torch.mean(xf * xf, dim=-1, keepdim=True) + eps)
+
+
 def clamp_slot(idx: int, n_slots: int, max_trained_slot: Optional[int] = None) -> int:
     if n_slots <= 0:
         return 0
@@ -139,6 +153,23 @@ class PreFoldedGroupedCrossPassMixer(nn.Module):
         self.register_buffer("mix_b_t", torch.zeros(eff_rank, self.stream_dim, dtype=torch.float32))
         self.register_buffer("g_eff", torch.zeros(self.hc_count, self.hidden_size, dtype=torch.float32))
         self.register_buffer("dk_eff", torch.zeros(self.hc_count, self.hidden_size, dtype=torch.float32))
+        # When folded, `mix_a_t` holds `diag(1 + norm_w) @ A^T` and `mix_b_t` holds `B^T * g_eff`, so the
+        # forward needs only an unweighted RMS norm and one low-rank product (same math, fewer passes).
+        self.folded = False
+
+    @torch.no_grad()
+    def enable_folding_(self, a_storage: Optional[torch.Tensor] = None) -> None:
+        """Switch to the folded layout. Call BEFORE `load_from_ckpt`.
+
+        `a_storage` (optional) is a `[stream_dim, rank]` view into a stacked buffer owned by a
+        `FusedCrossPassMixerGroup`; `mix_a_t` then lives inside that stack (no extra memory).
+        """
+        if a_storage is not None:
+            if tuple(a_storage.shape) != tuple(self.mix_a_t.shape):
+                raise ValueError(f"a_storage shape {tuple(a_storage.shape)} != {tuple(self.mix_a_t.shape)}")
+            a_storage.copy_(self.mix_a_t)
+            self.mix_a_t = a_storage
+        self.folded = True
 
     @torch.no_grad()
     def load_from_ckpt(
@@ -166,16 +197,83 @@ class PreFoldedGroupedCrossPassMixer(nn.Module):
             dk = dk + tensors[f"{pfx}dkappa_pass"][pi].float() + tensors[f"{pfx}dkappa_rem"][ri].float()
         self.g_eff.copy_(g)
         self.dk_eff.copy_(dk)
+        if self.folded:
+            self.mix_a_t.mul_(self.norm.one_plus_w.reshape(-1, 1))
+            self.mix_b_t.mul_(self.g_eff.reshape(1, -1))
 
     def forward(self, x: torch.Tensor, m_prev: torch.Tensor) -> torch.Tensor:
         orig_dtype = x.dtype
         prefix = x.shape[:-1]
         m4 = m_prev.reshape(*prefix, self.hc_count, self.hidden_size)
+        if self.folded:
+            n_flat = rms_normalize_fp32(m4, self.norm.eps).flatten(-2)
+            return self.forward_from_hidden(x, n_flat @ self.mix_a_t)
         u_flat = self.norm(m4).flatten(-2)
         delta4 = ((u_flat @ self.mix_a_t) @ self.mix_b_t).reshape_as(m4)
         x4 = x.reshape(*prefix, self.hc_count, self.hidden_size).float()
         out4 = x4 + self.dk_eff * x4 + self.g_eff * delta4
         return out4.flatten(-2).to(orig_dtype)
+
+    def forward_from_hidden(self, x: torch.Tensor, h: torch.Tensor) -> torch.Tensor:
+        """Folded forward given the rank-`r` hidden `h = rmsnorm(m_prev) @ mix_a_t` (fp32)."""
+        out = h @ self.mix_b_t  # [..., stream_dim] fp32, already scaled by g_eff
+        out.addcmul_(x.float(), (1.0 + self.dk_eff).reshape(-1))
+        return out.to(x.dtype)
+
+
+class FusedCrossPassMixerGroup(nn.Module):
+    """Batches every cross-pass mixer of one extra pass that reads the SAME source (`core_exit`).
+
+    All mixers of a pass then share `rmsnorm(s_prev)`, so the norm runs once and the 16 rank-128
+    down-projections become one `[N, stream_dim] @ [stream_dim, 16 * 128]` GEMM. Each mixer then only
+    needs its up-projection plus a fused `(1 + dk) * x` (see `PreFoldedGroupedCrossPassMixer.forward_from_hidden`).
+    The mixers' `mix_a_t` buffers are views into `a_stack`, so this costs no extra weight memory, and
+    `reload_loop_adapter_inplace` keeps working through the mixers' own `load_from_ckpt`.
+    """
+
+    def __init__(self, layer_ids: Sequence[int], mixers: Sequence["PreFoldedGroupedCrossPassMixer"]) -> None:
+        super().__init__()
+        if not mixers or len(layer_ids) != len(mixers):
+            raise ValueError("FusedCrossPassMixerGroup needs one mixer per layer id")
+        m0 = mixers[0]
+        self.hc_count, self.hidden_size, self.eps = m0.hc_count, m0.hidden_size, m0.norm.eps
+        ranks = [int(m.mix_a_t.shape[1]) for m in mixers]
+        self.register_buffer(
+            "a_stack",
+            torch.zeros(m0.stream_dim, sum(ranks), dtype=torch.float32, device=m0.mix_a_t.device),
+        )
+        self._mixers = list(mixers)  # plain list: the mixers stay registered under the controller only
+        self._ranges: List[Tuple[int, int]] = []  # column range of each mixer in `a_stack`, same order as `_mixers`
+        self._slices: Dict[int, Tuple[int, int]] = {}  # layer id -> column range
+        off = 0
+        for lid, m, r in zip(layer_ids, mixers, ranks):
+            self._ranges.append((off, off + r))
+            self._slices[int(lid)] = (off, off + r)
+            m.enable_folding_(self.a_stack[:, off : off + r])
+            off += r
+
+    @torch.no_grad()
+    def _rebind_if_moved_(self) -> None:
+        # `Module.to()` / `_apply` moves the stack and the mixers' views separately; re-alias any view that
+        # no longer points at its own columns of the stack (cheap pointer checks, no device sync).
+        base, step = self.a_stack.data_ptr(), self.a_stack.element_size()
+        for m, (s0, s1) in zip(self._mixers, self._ranges):
+            if m.mix_a_t.data_ptr() == base + s0 * step:
+                continue
+            view = self.a_stack[:, s0:s1]
+            view.copy_(m.mix_a_t.to(view.device, view.dtype))
+            m.mix_a_t = view
+
+    def hidden(self, m_prev: torch.Tensor) -> torch.Tensor:
+        """`rmsnorm(m_prev) @ [A'_l0 | A'_l1 | ...]`, fp32 `[..., sum(ranks)]`, computed once per pass."""
+        self._rebind_if_moved_()
+        prefix = m_prev.shape[:-1]
+        n_flat = rms_normalize_fp32(m_prev.reshape(*prefix, self.hc_count, self.hidden_size), self.eps).flatten(-2)
+        return n_flat @ self.a_stack
+
+    def hidden_slice(self, h_all: torch.Tensor, layer_id: int) -> torch.Tensor:
+        s0, s1 = self._slices[int(layer_id)]
+        return h_all[..., s0:s1]
 
 
 @torch.no_grad()

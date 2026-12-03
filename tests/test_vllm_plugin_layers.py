@@ -84,3 +84,96 @@ def test_shared_base_across_two_wrappers_yields_one_request():
     w_pass2 = L.SlicedLoRALinear(base, [(0, 4, torch.randn(8, 2), torch.randn(2, 4))])
     root = nn.ModuleDict({"a": w_pass1, "b": w_pass2})
     assert _collect_request_names(root) == ["linear.bf16_gemv.model.layers.20.self_attn.o_proj.m1"]
+
+
+# ---------------------------------------------------------------------------------------------
+# Random loop-adapter tensors in the plugin's normalized (`looped-qwen4-exp-v1`) key layout
+# ---------------------------------------------------------------------------------------------
+
+HC, HID, RANK, N_SLOTS = 4, 64, 8, 3
+STREAM = HC * HID
+
+
+def _rand(*shape, scale=1.0, gen=None):
+    return torch.randn(*shape, generator=gen) * scale
+
+
+def make_mixer_tensors(layer_ids, gen):
+    t = {}
+    for lid in layer_ids:
+        p = f"cross_pass_mixers.{lid}."
+        t[p + "norm.weight"] = _rand(HC, HID, scale=0.2, gen=gen)
+        t[p + "mix_a"] = _rand(RANK, STREAM, scale=STREAM**-0.5, gen=gen)
+        t[p + "mix_b"] = _rand(STREAM, RANK, scale=RANK**-0.5, gen=gen)
+        t[p + "gamma"] = _rand(HC, HID, scale=0.1, gen=gen)
+        t[p + "delta_kappa"] = _rand(HC, HID, scale=0.05, gen=gen)
+        for k in ("gamma_pass", "gamma_rem", "dkappa_pass", "dkappa_rem"):
+            t[p + k] = _rand(N_SLOTS, HC, HID, scale=0.02, gen=gen)
+    return t
+
+
+def _rel_err(a: torch.Tensor, b: torch.Tensor) -> float:
+    return float((a.double() - b.double()).abs().max() / b.double().abs().max().clamp_min(1e-12))
+
+
+# bf16 has 8 mantissa bits (ulp 2^-8 relative); one rounding flip per element per step is expected.
+BF16_REL_TOL = 2.0 ** -6
+FP32_REL_TOL = 1e-5
+
+
+def _mixer_pair(layer_ids, tensors, *, fused: bool):
+    mixers = nn.ModuleDict({str(l): L.PreFoldedGroupedCrossPassMixer(HC, HID, RANK) for l in layer_ids})
+    group = None
+    if fused:
+        group = L.FusedCrossPassMixerGroup(layer_ids, [mixers[str(l)] for l in layer_ids])
+    for l in layer_ids:
+        mixers[str(l)].load_from_ckpt(tensors, layer_idx=l, p_idx=0, rem_idx=1)
+    return mixers, group
+
+
+def _run_mixers(mixers, group, layer_ids, x, s_prev):
+    h_all = group.hidden(s_prev) if group is not None else None
+    for l in layer_ids:
+        m = mixers[str(l)]
+        x = m.forward_from_hidden(x, group.hidden_slice(h_all, l)) if group is not None else m(x, s_prev)
+    return x
+
+
+@pytest.mark.parametrize("dtype,tol", [(torch.float32, FP32_REL_TOL), (torch.bfloat16, BF16_REL_TOL)])
+def test_fused_mixer_group_matches_reference(dtype, tol):
+    gen = torch.Generator().manual_seed(1)
+    lids = list(range(16, 32))
+    tensors = make_mixer_tensors(lids, gen)
+    ref, _ = _mixer_pair(lids, tensors, fused=False)
+    fus, grp = _mixer_pair(lids, tensors, fused=True)
+    x = _rand(2, 17, STREAM, gen=gen).to(dtype)
+    s_prev = _rand(2, 17, STREAM, scale=3.0, gen=gen).to(dtype)
+    y_ref = _run_mixers(ref, None, lids, x, s_prev)
+    y_fus = _run_mixers(fus, grp, lids, x, s_prev)
+    assert y_fus.dtype == dtype and y_fus.shape == y_ref.shape
+    assert _rel_err(y_fus, y_ref) < tol
+    # Folded mixers also work one at a time (`layer_tap` mixer source path).
+    y_one = _run_mixers(fus, None, lids, x, s_prev)
+    assert _rel_err(y_one, y_ref) < tol
+    # Zero extra weight memory: each mixer's `mix_a_t` is a view into the group's stack.
+    assert all(fus[str(l)].mix_a_t.data_ptr() >= grp.a_stack.data_ptr() for l in lids)
+
+
+def test_fused_mixer_group_hot_reload_and_module_move():
+    gen = torch.Generator().manual_seed(2)
+    lids = [19, 23, 27, 31]
+    fus, grp = _mixer_pair(lids, make_mixer_tensors(lids, gen), fused=True)
+    # In-place adapter reload (RLVR path) must flow through to the stacked buffer.
+    t2 = make_mixer_tensors(lids, gen)
+    for l in lids:
+        fus[str(l)].load_from_ckpt(t2, layer_idx=l, p_idx=1, rem_idx=0)
+    ref = nn.ModuleDict({str(l): L.PreFoldedGroupedCrossPassMixer(HC, HID, RANK) for l in lids})
+    for l in lids:
+        ref[str(l)].load_from_ckpt(t2, layer_idx=l, p_idx=1, rem_idx=0)
+    x, s = _rand(9, STREAM, gen=gen), _rand(9, STREAM, gen=gen)
+    assert _rel_err(_run_mixers(fus, grp, lids, x, s), _run_mixers(ref, None, lids, x, s)) < FP32_REL_TOL
+    # `Module._apply` (e.g. `.to(device)`) re-allocates buffers one by one; the group must re-alias.
+    root = nn.ModuleDict({"mixers": fus, "group": grp})
+    root._apply(lambda t: t.clone())
+    assert _rel_err(_run_mixers(fus, grp, lids, x, s), _run_mixers(ref, None, lids, x, s)) < FP32_REL_TOL
+    assert fus[str(lids[0])].mix_a_t.data_ptr() == grp.a_stack.data_ptr()
