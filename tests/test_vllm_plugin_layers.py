@@ -213,3 +213,113 @@ def test_folded_entry_matches_reference(s_hat_mode, dtype, tol):
     for e in (ref, fol):
         e.load_from_ckpt(t2, p_idx=1, rem_idx=0)
     assert _rel_err(fol(anchor, s_prev), ref(anchor, s_prev)) < tol
+
+
+# ---------------------------------------------------------------------------------------------
+# Stacked LoRA (one A GEMM, in-place adds) vs the per-slice clone path
+# ---------------------------------------------------------------------------------------------
+
+
+class _TupleBase(nn.Linear):
+    def forward(self, x):
+        return super().forward(x), None
+
+
+def _lora_slices(widths, n_in, rank, gen, dtype):
+    out, s0 = [], 0
+    for w in widths:
+        a = (_rand(n_in, rank, scale=n_in**-0.5, gen=gen)).to(dtype)
+        b = (_rand(rank, w, scale=0.1, gen=gen)).to(dtype)
+        out.append((s0, s0 + w, a, b))
+        s0 += w
+    return out
+
+
+@pytest.mark.parametrize("widths", [[24], [16, 8], [12, 6, 6], [10, 6]])
+@pytest.mark.parametrize("tuple_out", [False, True])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_stacked_lora_matches_per_slice(widths, tuple_out, dtype):
+    gen = torch.Generator().manual_seed(4)
+    n_in, n_out = 32, 24  # `[10, 6]` leaves the last 8 output columns without a LoRA slice
+    base = (_TupleBase if tuple_out else nn.Linear)(n_in, n_out, bias=False).to(dtype)
+    slices = _lora_slices(widths, n_in, 4, gen, dtype)
+    ref = L.SlicedLoRALinear(base, slices)
+    stk = L.SlicedLoRALinear(base, slices, stacked=True)
+    x = _rand(3, 7, n_in, gen=gen).to(dtype)
+    with torch.no_grad():
+        y_ref, y_stk = ref(x), stk(x)
+        if tuple_out:
+            assert y_stk[1] is None
+            y_ref, y_stk = y_ref[0], y_stk[0]
+        assert y_stk.dtype == dtype
+        assert _rel_err(y_stk, y_ref) < (FP32_REL_TOL if dtype == torch.float32 else BF16_REL_TOL)
+        # Hot reload of the slices writes through the views into the stack.
+        new = _lora_slices(widths, n_in, 4, gen, dtype)
+        ref.update_slices_(new)
+        stk.update_slices_(new)
+        y_ref, y_stk = ref(x), stk(x)
+        if tuple_out:
+            y_ref, y_stk = y_ref[0], y_stk[0]
+        assert _rel_err(y_stk, y_ref) < (FP32_REL_TOL if dtype == torch.float32 else BF16_REL_TOL)
+
+
+def test_stacked_lora_survives_module_apply():
+    gen = torch.Generator().manual_seed(5)
+    base = nn.Linear(16, 12, bias=False)
+    slices = _lora_slices([8, 4], 16, 2, gen, torch.float32)
+    ref = L.SlicedLoRALinear(base, slices)
+    stk = L.SlicedLoRALinear(base, slices, stacked=True)
+    stk._apply(lambda t: t.clone())
+    new = _lora_slices([8, 4], 16, 2, gen, torch.float32)
+    ref.update_slices_(new)
+    stk.update_slices_(new)
+    x = _rand(5, 16, gen=gen)
+    with torch.no_grad():
+        assert _rel_err(stk(x), ref(x)) < FP32_REL_TOL
+    assert stk.a_t_0.data_ptr() == stk.a_t_stack.data_ptr()
+
+
+def test_stacked_lora_never_writes_into_a_pooled_output():
+    """A base layer that returns a window of a persistent buffer must not see that buffer modified."""
+
+    class _PooledBase(nn.Linear):
+        def __init__(self):
+            super().__init__(8, 6, bias=False)
+            self.pool = torch.zeros(64, 6)
+
+        def forward(self, x):
+            out = self.pool[: x.shape[0]]
+            out.copy_(super().forward(x))
+            return out
+
+    gen = torch.Generator().manual_seed(6)
+    base = _PooledBase()
+    slices = _lora_slices([4, 2], 8, 2, gen, torch.float32)
+    ref = L.SlicedLoRALinear(base, slices)
+    stk = L.SlicedLoRALinear(base, slices, stacked=True)
+    x = _rand(5, 8, gen=gen)
+    with torch.no_grad():
+        y_ref = ref(x).clone()
+        y_stk = stk(x)
+        assert _rel_err(y_stk, y_ref) < FP32_REL_TOL
+        assert torch.equal(base.pool[:5], nn.functional.linear(x, base.weight))  # pool still holds the base output
+
+
+def test_stacked_lora_clones_strided_outputs():
+    """A base layer returning a transposed (strided) view of a buffer it keeps must not be written."""
+
+    class _StridedBase(nn.Linear):
+        def forward(self, x):
+            self.keep = (x @ self.weight.t()).t().contiguous()  # [out, N], kept by the layer
+            return self.keep.t()  # strided view, storage size == numel
+
+    gen = torch.Generator().manual_seed(7)
+    base = _StridedBase(8, 6, bias=False)
+    slices = _lora_slices([4, 2], 8, 2, gen, torch.float32)
+    ref, stk = L.SlicedLoRALinear(base, slices), L.SlicedLoRALinear(base, slices, stacked=True)
+    x = _rand(5, 8, gen=gen)
+    with torch.no_grad():
+        y_ref = ref(x).clone()
+        y_stk = stk(x)
+        assert _rel_err(y_stk, y_ref) < FP32_REL_TOL
+        assert torch.equal(base.keep.t(), nn.functional.linear(x, base.weight))

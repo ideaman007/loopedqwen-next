@@ -396,6 +396,7 @@ class SlicedLoRALinear(nn.Module):
         *,
         fp32_eval: bool = False,
         all_reduce_rank_hidden: bool = False,
+        stacked: bool = False,
     ) -> None:
         super().__init__()
         self.base = base
@@ -408,11 +409,27 @@ class SlicedLoRALinear(nn.Module):
             self.register_buffer(f"a_t_{idx}", a_t.contiguous())
             self.register_buffer(f"b_t_{idx}", b_t.contiguous())
         self._n_slices = len(self._ranges)
+        # Stacked mode: all slices' A factors live side by side in `a_t_stack` (`a_t_{i}` are views into it),
+        # so one `x @ A_stack` GEMM reads `x` once, and each slice's delta is added IN PLACE to the fresh
+        # base output instead of cloning it.
+        self._stacked = bool(stacked) and self._n_slices > 0
+        self._rank_offsets: List[Tuple[int, int]] = []
+        if self._stacked:
+            a_list = [getattr(self, f"a_t_{i}") for i in range(self._n_slices)]
+            self.register_buffer("a_t_stack", torch.cat(a_list, dim=1).contiguous())
+            off = 0
+            for i, a_t in enumerate(a_list):
+                r = int(a_t.shape[1])
+                self._rank_offsets.append((off, off + r))
+                setattr(self, f"a_t_{i}", self.a_t_stack[:, off : off + r])
+                off += r
 
     @torch.no_grad()
     def update_slices_(self, slices: Sequence[Tuple[int, int, torch.Tensor, torch.Tensor]]) -> None:
         if len(slices) != self._n_slices:
             raise ValueError(f"Slice count changed ({len(slices)} != {self._n_slices}); rebuild module instead.")
+        if self._stacked:
+            self._rebind_stack_if_moved_()
         for idx, (start, end, a_t, b_t) in enumerate(slices):
             if self._ranges[idx] != (int(start), int(end)):
                 raise ValueError(f"Slice range mismatch at {idx}: {self._ranges[idx]} != {(start, end)}")
@@ -429,6 +446,10 @@ class SlicedLoRALinear(nn.Module):
             is_tuple = False
 
         if self._n_slices == 0:
+            return (y, bias) if is_tuple else y
+
+        if self._stacked:
+            y = self._add_stacked_deltas_(x, y)
             return (y, bias) if is_tuple else y
 
         # Clone only if `y` aliases another view and needs slice writes
@@ -450,6 +471,48 @@ class SlicedLoRALinear(nn.Module):
                 y_out[..., s0:s1] = y_out[..., s0:s1] + delta
 
         return (y_out, bias) if is_tuple else y_out
+
+    def _rebind_stack_if_moved_(self) -> None:
+        # `Module._apply` (e.g. `.to()`) re-allocates buffers one by one; restore the views.
+        base, step = self.a_t_stack.data_ptr(), self.a_t_stack.element_size()
+        with torch.no_grad():
+            for i, (r0, r1) in enumerate(self._rank_offsets):
+                if self._buffers[f"a_t_{i}"].data_ptr() == base + r0 * step:
+                    continue
+                view = self.a_t_stack[:, r0:r1]
+                view.copy_(self._buffers[f"a_t_{i}"].to(view.device, view.dtype))
+                self._buffers[f"a_t_{i}"] = view
+
+    def _add_stacked_deltas_(self, x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+        """Add every slice's delta to `y` and return it.
+
+        Writes in place only when `y` looks like a fresh GEMM output: contiguous, at offset 0 and filling its
+        whole storage. A window into a larger (pooled / preallocated) buffer or a strided view is cloned
+        first. Contract: the wrapped layer must not hand out a tensor it keeps using elsewhere (vLLM linear
+        layers and custom ops return fresh outputs); exact-size shared storage cannot be detected here.
+        """
+        self._rebind_stack_if_moved_()
+        if (
+            not y.is_contiguous()
+            or y.storage_offset() != 0
+            or y.untyped_storage().nbytes() != y.numel() * y.element_size()
+        ):
+            y = y.clone()
+        a_stack = self.a_t_stack
+        x_in = x.float() if self.fp32_eval else x.to(a_stack.dtype)
+        h = x_in @ a_stack
+        if self.all_reduce_rank_hidden:
+            from vllm.distributed import tensor_model_parallel_all_reduce
+
+            h = tensor_model_parallel_all_reduce(h)
+        width = y.shape[-1]
+        for idx, ((s0, s1), (r0, r1)) in enumerate(zip(self._ranges, self._rank_offsets)):
+            delta = (h[..., r0:r1] @ getattr(self, f"b_t_{idx}")).to(y.dtype)
+            if s0 == 0 and s1 == width:
+                y.add_(delta)
+            else:
+                y[..., s0:s1].add_(delta)
+        return y
 
     def __getattr__(self, name: str):
         try:
