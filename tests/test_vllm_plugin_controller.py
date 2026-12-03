@@ -125,7 +125,7 @@ def make_adapter(gen: torch.Generator):
     return t
 
 
-def build(adapter, *, fast: bool, num_passes: int = 2, mixer_source: str = "core_exit", seed: int = 5):
+def build(adapter, *, fast: bool, num_passes: int = 2, mixer_source: str = "core_exit", seed: int = 5, merge=None):
     gen = torch.Generator().manual_seed(seed)
     base = nn.ModuleList([TinyDecoderLayer(gen) for _ in range(N_LAYERS)])
     extra = [
@@ -156,6 +156,8 @@ def build(adapter, *, fast: bool, num_passes: int = 2, mixer_source: str = "core
         loop_cd_rms_mode="global",
     )
     flags = {f: fast for f in FAST_PATH_FLAGS if any(f == fld.name for fld in dataclasses.fields(rcfg))}
+    if merge is not None and "merge_coda_lora" in flags:
+        flags["merge_coda_lora"] = merge
     rcfg = dataclasses.replace(rcfg, **flags)
 
     class _FinalMixer(nn.Module):
@@ -188,6 +190,8 @@ def assert_fast_paths_active(ctrl):
     if getattr(rc, "stacked_lora", False):
         wrappers = [m for m in ctrl.modules() if isinstance(m, SlicedLoRALinear)]
         assert wrappers and all(w._stacked for w in wrappers)
+    if getattr(rc, "merge_coda_lora", False):
+        assert ctrl._coda_merged
 
 
 def run(ctrl, h):
@@ -209,8 +213,9 @@ def test_controller_fast_paths_match_reference(mixer_source):
         opt = run(ctrl_opt, h)
         # Same model run fully in fp32 (reference path) = rounding-free yardstick for the bf16 error.
         ref32 = build(adapter, fast=False, mixer_source=mixer_source).float()
-        # In fp32 the optimized path differs from the reference only by fp32 rounding.
-        opt32 = build(adapter, fast=True, mixer_source=mixer_source).float()
+        # In fp32 the fp32-math fast paths differ from the reference only by fp32 rounding. (The coda merge is
+        # left out here: merging rounds the merged weight to bf16 once, which the bf16 checks below cover.)
+        opt32 = build(adapter, fast=True, mixer_source=mixer_source, merge=False).float()
         err32 = _rel_err(run(opt32, h.float()), run(ref32, h.float()))
     print(f"\n[{mixer_source}] fp32 optimized vs fp32 reference: {err32:.3e}")
     assert err32 < 1e-4, err32
@@ -238,3 +243,39 @@ def test_controller_three_passes_with_loop_cd():
         err = _rel_err(run(opt, h), run(ref, h))
     print(f"\n[T=3] max rel diff optimized vs reference: {err:.3e}")
     assert err < 2.0**-5, err
+
+
+def test_coda_lora_merge_into_base_weights():
+    adapter = make_adapter(torch.Generator().manual_seed(31))
+    ctrl = build(adapter, fast=True)
+    assert ctrl.rcfg.merge_coda_lora
+    # Coda layers keep plain base linears (no wrappers), pass-2 layers keep their LoRA wrappers.
+    for lid in range(CORE_END, N_LAYERS):
+        layer = ctrl.base_layers[lid]
+        for mod in (layer.self_attn.qkv_proj, layer.self_attn.o_proj, layer.mlp.gate,
+                    layer.mlp.shared_expert.gate_up_proj, layer.mlp.shared_expert.down_proj):
+            assert not isinstance(mod, SlicedLoRALinear)
+    assert isinstance(ctrl.extra_pass_layers[0][0].self_attn.qkv_proj, SlicedLoRALinear)
+    # Core base layers (shared with pass 2) are never modified.
+    ref = build(adapter, fast=False)
+    for lid in range(CORE_END):
+        assert torch.equal(ctrl.base_layers[lid].self_attn.qkv_proj.weight, ref.base_layers[lid].self_attn.qkv_proj.weight)
+    # Merged weights make hot reload unsafe: it must refuse instead of double-applying the delta.
+    with pytest.raises(RuntimeError, match="VLLM_LOOPED_MERGE_CODA_LORA=0"):
+        ctrl.reload_loop_adapter_inplace(adapter, num_passes=2)
+
+
+def test_coda_merge_is_off_for_direct_users_and_on_for_serving(monkeypatch):
+    assert VllmLoopNextRuntimeConfig().merge_coda_lora is False
+    from vllm_looped_qwen4_exp.modeling_looped_qwen4_exp import resolve_vllm_loop_config
+
+    monkeypatch.setenv("VLLM_LOOPED_CKPT", "zero")
+    for k in ("VLLM_LOOPED_MERGE_CODA_LORA", "VLLM_LOOPED_FUSED_MIXERS", "VLLM_LOOPED_FUSED_ENTRY", "VLLM_LOOPED_STACKED_LORA"):
+        monkeypatch.delenv(k, raising=False)
+    cfg = SimpleNamespace(looped_qwen_next={"num_passes": 2})
+    rc = resolve_vllm_loop_config(cfg)
+    assert (rc.fused_mixers, rc.fused_entry, rc.stacked_lora, rc.merge_coda_lora) == (True, True, True, True)
+    for k in ("VLLM_LOOPED_MERGE_CODA_LORA", "VLLM_LOOPED_FUSED_MIXERS", "VLLM_LOOPED_FUSED_ENTRY", "VLLM_LOOPED_STACKED_LORA"):
+        monkeypatch.setenv(k, "0")
+    rc = resolve_vllm_loop_config(cfg)
+    assert (rc.fused_mixers, rc.fused_entry, rc.stacked_lora, rc.merge_coda_lora) == (False, False, False, False)

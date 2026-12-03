@@ -523,6 +523,36 @@ class SlicedLoRALinear(nn.Module):
             return getattr(self.base, name)
 
 
+@torch.no_grad()
+def merge_lora_slices_into_linear_(
+    linear: nn.Module, slices: Sequence[Tuple[int, int, torch.Tensor, torch.Tensor]]
+) -> bool:
+    """Add pre-folded LoRA deltas straight into an unquantized linear's weight: `W[s0:s1] += (a_t @ b_t)^T`.
+
+    Valid for column- and row-parallel layers alike (`fold_lora_pair_tp` already shards `a_t`/`b_t` to
+    match the local weight shard). The sum is formed in fp32 and rounded once to the weight dtype.
+    Returns False (and changes nothing) when the layer is quantized, a wrapper, or shapes don't match,
+    so the caller can fall back to a `SlicedLoRALinear` wrapper.
+    """
+    if isinstance(linear, (SlicedLoRALinear, SlicedTopKRouter)):
+        return False
+    w = getattr(linear, "weight", None)
+    if not isinstance(w, torch.Tensor) or w.ndim != 2 or w.is_meta:
+        return False
+    if w.dtype not in (torch.bfloat16, torch.float16, torch.float32):
+        return False
+    qm = getattr(linear, "quant_method", None)
+    if qm is not None and "Unquantized" not in type(qm).__name__:
+        return False
+    for s0, s1, a_t, b_t in slices:
+        if not (0 <= s0 < s1 <= w.shape[0]) or a_t.shape[0] != w.shape[1] or tuple(b_t.shape) != (a_t.shape[1], s1 - s0):
+            return False
+    for s0, s1, a_t, b_t in slices:
+        delta_t = (a_t.to(w.device).float() @ b_t.to(w.device).float()).t()
+        w[s0:s1].copy_((w[s0:s1].float() + delta_t).to(w.dtype))
+    return True
+
+
 class SlicedTopKRouter(nn.Module):
     """Pre-folded LoRA wrapper around HuggingFace `Qwen4ExpTextTopKRouter` (`mlp.gate`)."""
 
