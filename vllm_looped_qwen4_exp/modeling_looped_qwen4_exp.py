@@ -70,6 +70,7 @@ class VllmLoopNextRuntimeConfig:
     # environment switch, e.g. `VLLM_LOOPED_FUSED_MIXERS=0`, to fall back to the reference code path.
     fused_mixers: bool = True  # VLLM_LOOPED_FUSED_MIXERS
     fused_entry: bool = True  # VLLM_LOOPED_FUSED_ENTRY
+    stacked_lora: bool = True  # VLLM_LOOPED_STACKED_LORA
 
     @property
     def max_trained_slot(self) -> int:
@@ -303,6 +304,7 @@ def resolve_vllm_loop_config(hf_cfg) -> VllmLoopNextRuntimeConfig:
         control_t1=control_t1,
         fused_mixers=env_flag("VLLM_LOOPED_FUSED_MIXERS", True),
         fused_entry=env_flag("VLLM_LOOPED_FUSED_ENTRY", True),
+        stacked_lora=env_flag("VLLM_LOOPED_STACKED_LORA", True),
     )
 
 
@@ -413,6 +415,7 @@ def attach_or_update_qwen4_layer_loras(
                     slices,
                     fp32_eval=rcfg.fp32_lora_eval,
                     all_reduce_rank_hidden=row_allreduce,
+                    stacked=rcfg.stacked_lora,
                 ),
             )
         attached += len(slices)
@@ -536,7 +539,7 @@ def attach_or_update_qwen4_layer_loras(
             lin.weight = cur_gate.weight
             layer.mlp.gate = SlicedTopKRouter(
                 cur_gate,
-                SlicedLoRALinear(lin, r_slices, fp32_eval=rcfg.fp32_lora_eval),
+                SlicedLoRALinear(lin, r_slices, fp32_eval=rcfg.fp32_lora_eval, stacked=rcfg.stacked_lora),
             )
             attached += 1
         else:

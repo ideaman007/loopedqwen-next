@@ -17,6 +17,7 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
+from vllm_looped_qwen4_exp.layers import SlicedLoRALinear
 from vllm_looped_qwen4_exp.modeling_looped_qwen4_exp import (
     LoopedQwen4ExpController,
     VllmLoopNextRuntimeConfig,
@@ -184,6 +185,9 @@ def assert_fast_paths_active(ctrl):
         assert (ctrl.mixer_groups is not None) == (rc.mixer_source == "core_exit")
     if getattr(rc, "fused_entry", False):
         assert all(e.folded for e in ctrl.entries)
+    if getattr(rc, "stacked_lora", False):
+        wrappers = [m for m in ctrl.modules() if isinstance(m, SlicedLoRALinear)]
+        assert wrappers and all(w._stacked for w in wrappers)
 
 
 def run(ctrl, h):
