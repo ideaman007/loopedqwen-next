@@ -1040,9 +1040,15 @@ def _define_vllm_classes():
                 )
             if uses_deferred_hc and hasattr(ctrl.final_mixer, "combine_and_mix"):
                 if bo is not None:
-                    _, sample_h, _ = ctrl.final_mixer.combine_and_mix(hidden_states, bo, inj)
+                    multi_h, sample_h, _ = ctrl.final_mixer.combine_and_mix(hidden_states, bo, inj)
                 else:
-                    _, sample_h, _ = ctrl.final_mixer.mix(hidden_states)
+                    multi_h, sample_h, _ = ctrl.final_mixer.mix(hidden_states)
+                # Feed the MTP drafter the pre-final-mixer multi-stream state, exactly as stock
+                # Qwen4ExpModel.forward does. Without this the drafter reads an uninitialised
+                # buffer and speculative acceptance collapses to ~1.0 tokens/step.
+                mtp_buf = getattr(trunk, "_mtp_hidden_buffer", None)
+                if mtp_buf is not None:
+                    mtp_buf[: multi_h.shape[0]].copy_(multi_h)
                 return sample_h
             return ctrl.final_mixer(hidden_states)
 
