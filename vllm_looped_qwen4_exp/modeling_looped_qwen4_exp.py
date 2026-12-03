@@ -67,6 +67,7 @@ class VllmLoopNextRuntimeConfig:
     # Inference-only fast paths (same math up to fp32/bf16 rounding). Each can be disabled with its
     # environment switch, e.g. `VLLM_LOOPED_FUSED_MIXERS=0`, to fall back to the reference code path.
     fused_mixers: bool = True  # VLLM_LOOPED_FUSED_MIXERS
+    fused_entry: bool = True  # VLLM_LOOPED_FUSED_ENTRY
 
     @property
     def max_trained_slot(self) -> int:
@@ -285,6 +286,7 @@ def resolve_vllm_loop_config(hf_cfg) -> VllmLoopNextRuntimeConfig:
         loop_cd_rms_match=bool(lc.get("loop_cd_rms_match", True)),
         loop_cd_rms_mode=str(lc.get("loop_cd_rms_mode", "per_stream")),
         fused_mixers=env_flag("VLLM_LOOPED_FUSED_MIXERS", True),
+        fused_entry=env_flag("VLLM_LOOPED_FUSED_ENTRY", True),
     )
 
 
@@ -590,6 +592,12 @@ class LoopedQwen4ExpController(nn.Module):
                 for _ in range(n_extra)
             ]
         )
+
+        # Fold the workspace entry's `norm_a` weight and mix gate into its low-rank factors
+        # (`VLLM_LOOPED_FUSED_ENTRY=0` disables).
+        if rcfg.fused_entry:
+            for entry in self.entries:
+                entry.enable_folding_()
 
         # Fold each mixer's norm weight / gate into its low-rank factors and, when every mixer of a pass
         # reads the same core-exit state, batch them into one GEMM (`VLLM_LOOPED_FUSED_MIXERS=0` disables).

@@ -95,6 +95,13 @@ class PreFoldedFourStreamEntry(nn.Module):
         self.register_buffer("entry_b_t", torch.zeros(eff_rank, self.stream_dim, dtype=torch.float32))
         self.register_buffer("gs_tanh", torch.zeros(self.hc_count, self.hidden_size, dtype=torch.float32))
         self.register_buffer("gm_eff", torch.zeros(self.hc_count, self.hidden_size, dtype=torch.float32))
+        # When folded, the `norm_a` half of `entry_a_t` holds `diag(1 + w_a) @ A_a^T` and `entry_b_t` holds
+        # `B^T * gm_eff`, so the forward skips the `[.., 2 * stream_dim]` concat and the weighted `norm_a`.
+        self.folded = False
+
+    def enable_folding_(self) -> None:
+        """Switch to the folded layout. Call BEFORE `load_from_ckpt`."""
+        self.folded = True
 
     @torch.no_grad()
     def load_from_ckpt(
@@ -121,8 +128,13 @@ class PreFoldedFourStreamEntry(nn.Module):
             gm = gm + tensors["workspace_entry.g_mix_pass"][pi].float() + tensors["workspace_entry.g_mix_rem"][ri].float()
         self.gs_tanh.copy_(torch.tanh(gs))
         self.gm_eff.copy_(gm)
+        if self.folded:
+            self.entry_a_t[self.stream_dim :].mul_(self.norm_a.one_plus_w.reshape(-1, 1))
+            self.entry_b_t.mul_(self.gm_eff.reshape(1, -1))
 
     def forward(self, anchor: torch.Tensor, s_prev: torch.Tensor) -> torch.Tensor:
+        if self.folded:
+            return self._forward_folded(anchor, s_prev)
         orig_dtype = anchor.dtype
         prefix = anchor.shape[:-1]
         af = anchor.reshape(*prefix, self.hc_count, self.hidden_size).float()
@@ -137,6 +149,24 @@ class PreFoldedFourStreamEntry(nn.Module):
         delta4 = ((cat_flat @ self.entry_a_t) @ self.entry_b_t).reshape_as(af)
         out4 = af + self.gs_tanh * (s_hat - af) + self.gm_eff * delta4
         return out4.flatten(-2).to(orig_dtype)
+
+    def _forward_folded(self, anchor: torch.Tensor, s_prev: torch.Tensor) -> torch.Tensor:
+        orig_dtype = anchor.dtype
+        prefix = anchor.shape[:-1]
+        eps = self.norm_s.eps
+        af = anchor.reshape(-1, self.hc_count, self.hidden_size).float()
+        ns = self.norm_s(s_prev.reshape(-1, self.hc_count, self.hidden_size))
+        ms_a = torch.mean(af * af, dim=-1, keepdim=True) + eps
+        if self.s_hat_mode == "mul_ref_rms":
+            s_hat = ns * torch.sqrt(ms_a)
+        else:
+            s_hat = rms_match_fp32(ns, af, eps=eps)
+        # `cat([ns, na]) @ A == ns @ A_s + (af * rsqrt(ms_a)) @ (diag(1 + w_a) @ A_a)`
+        h = ns.flatten(-2) @ self.entry_a_t[: self.stream_dim]
+        h.addmm_((af * torch.rsqrt(ms_a)).flatten(-2), self.entry_a_t[self.stream_dim :])
+        out = torch.lerp(af, s_hat, self.gs_tanh).flatten(-2)
+        out.addmm_(h, self.entry_b_t)  # `entry_b_t` already carries `gm_eff`
+        return out.reshape(*prefix, self.stream_dim).to(orig_dtype)
 
 
 class PreFoldedGroupedCrossPassMixer(nn.Module):

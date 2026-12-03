@@ -177,3 +177,39 @@ def test_fused_mixer_group_hot_reload_and_module_move():
     root._apply(lambda t: t.clone())
     assert _rel_err(_run_mixers(fus, grp, lids, x, s), _run_mixers(ref, None, lids, x, s)) < FP32_REL_TOL
     assert fus[str(lids[0])].mix_a_t.data_ptr() == grp.a_stack.data_ptr()
+
+
+def make_entry_tensors(gen):
+    t = {
+        "workspace_entry.norm_s.weight": _rand(HC, HID, scale=0.2, gen=gen),
+        "workspace_entry.norm_a.weight": _rand(HC, HID, scale=0.2, gen=gen),
+        "workspace_entry.entry_a": _rand(RANK, 2 * STREAM, scale=(2 * STREAM) ** -0.5, gen=gen),
+        "workspace_entry.entry_b": _rand(STREAM, RANK, scale=RANK**-0.5, gen=gen),
+        "workspace_entry.g_state_base": _rand(HC, HID, scale=0.5, gen=gen),
+        "workspace_entry.g_mix_base": _rand(HC, HID, scale=0.3, gen=gen),
+    }
+    for k in ("g_state_pass", "g_state_rem", "g_mix_pass", "g_mix_rem"):
+        t[f"workspace_entry.{k}"] = _rand(N_SLOTS, HC, HID, scale=0.05, gen=gen)
+    return t
+
+
+@pytest.mark.parametrize("s_hat_mode", ["mul_ref_rms", "rms_match"])
+@pytest.mark.parametrize("dtype,tol", [(torch.float32, FP32_REL_TOL), (torch.bfloat16, BF16_REL_TOL)])
+def test_folded_entry_matches_reference(s_hat_mode, dtype, tol):
+    gen = torch.Generator().manual_seed(3)
+    tensors = make_entry_tensors(gen)
+    ref = L.PreFoldedFourStreamEntry(HC, HID, RANK, s_hat_mode=s_hat_mode)
+    fol = L.PreFoldedFourStreamEntry(HC, HID, RANK, s_hat_mode=s_hat_mode)
+    fol.enable_folding_()
+    for e in (ref, fol):
+        e.load_from_ckpt(tensors, p_idx=0, rem_idx=1)
+    anchor = _rand(2, 13, STREAM, gen=gen).to(dtype)
+    s_prev = _rand(2, 13, STREAM, scale=4.0, gen=gen).to(dtype)
+    y_ref, y_fol = ref(anchor, s_prev), fol(anchor, s_prev)
+    assert y_fol.dtype == dtype and y_fol.shape == y_ref.shape
+    assert _rel_err(y_fol, y_ref) < tol
+    # Hot reload with a different slot keeps the folded layout consistent.
+    t2 = make_entry_tensors(gen)
+    for e in (ref, fol):
+        e.load_from_ckpt(t2, p_idx=1, rem_idx=0)
+    assert _rel_err(fol(anchor, s_prev), ref(anchor, s_prev)) < tol
