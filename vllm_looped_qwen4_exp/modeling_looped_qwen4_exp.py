@@ -27,11 +27,13 @@ import torch
 from torch import nn
 
 from .layers import (
+    FusedCrossPassMixerGroup,
     PreFoldedFourStreamEntry,
     PreFoldedGroupedCrossPassMixer,
     SlicedLoRALinear,
     SlicedTopKRouter,
     fold_lora_pair_tp,
+    env_flag,
     rms_match_fp32,
 )
 
@@ -64,6 +66,9 @@ class VllmLoopNextRuntimeConfig:
     loop_cd_rms_mode: str = "per_stream"  # "per_stream" | "global"
     delta_rms_match: bool = False
     control_t1: bool = False
+    # Inference-only fast paths (same math up to fp32/bf16 rounding). Each can be disabled with its
+    # environment switch, e.g. `VLLM_LOOPED_FUSED_MIXERS=0`, to fall back to the reference code path.
+    fused_mixers: bool = True  # VLLM_LOOPED_FUSED_MIXERS
 
     @property
     def max_trained_slot(self) -> int:
@@ -295,6 +300,7 @@ def resolve_vllm_loop_config(hf_cfg) -> VllmLoopNextRuntimeConfig:
         loop_cd_rms_mode=str(lc.get("loop_cd_rms_mode", "per_stream")),
         delta_rms_match=delta_rms_match,
         control_t1=control_t1,
+        fused_mixers=env_flag("VLLM_LOOPED_FUSED_MIXERS", True),
     )
 
 
@@ -601,6 +607,24 @@ class LoopedQwen4ExpController(nn.Module):
             ]
         )
 
+        # Fold each mixer's norm weight / gate into its low-rank factors and, when every mixer of a pass
+        # reads the same core-exit state, batch them into one GEMM (`VLLM_LOOPED_FUSED_MIXERS=0` disables).
+        self.mixer_groups: Optional[nn.ModuleList] = None
+        if rcfg.fused_mixers and rcfg.mixer_layers:
+            if rcfg.mixer_source == "core_exit":
+                self.mixer_groups = nn.ModuleList(
+                    [
+                        FusedCrossPassMixerGroup(
+                            rcfg.mixer_layers, [self.mixers[p_idx][str(lid)] for lid in rcfg.mixer_layers]
+                        )
+                        for p_idx in range(n_extra)
+                    ]
+                )
+            else:
+                for p_idx in range(n_extra):
+                    for lid in rcfg.mixer_layers:
+                        self.mixers[p_idx][str(lid)].enable_folding_()
+
         for p_idx, pass_layers in enumerate(self.extra_pass_layers):
             for offset, dst_layer in enumerate(pass_layers):
                 src_layer = self.base_layers[rcfg.core_start + offset]
@@ -712,6 +736,13 @@ class LoopedQwen4ExpController(nn.Module):
 
         return total_attached
 
+    def pass_mixer_hidden(self, p_idx: int, s_prev: torch.Tensor):
+        """Return `(group, hidden)` for the batched mixers of extra pass `p_idx`, or `(None, None)`."""
+        if self.mixer_groups is None or self.rcfg.mixer_source != "core_exit":
+            return None, None
+        group = self.mixer_groups[p_idx]
+        return group, group.hidden(s_prev)
+
     def run_recurrent_trunk(
         self,
         stream_h: torch.Tensor,  # [N, 4 * D] or [B, S, 4 * D] post-embed repeat
@@ -754,14 +785,20 @@ class LoopedQwen4ExpController(nn.Module):
             h_cur = self.entries[p_idx](anchor_h, s_prev)
             next_taps: Dict[int, torch.Tensor] = {}
             pass_layers = self.extra_pass_layers[p_idx]
+            mix_group, mix_h = self.pass_mixer_hidden(p_idx, s_prev)
 
             for offset in range(self.rcfg.core_end - self.rcfg.core_start):
                 lid = self.rcfg.core_start + offset
                 if lid in mixer_set:
-                    m_in = s_prev if is_core_exit else prev_taps[lid]
-                    if not is_core_exit and p < T - 1:
-                        next_taps[lid] = h_cur
-                    h_cur = self.mixers[p_idx][str(lid)](h_cur, m_in)
+                    if mix_group is not None:
+                        h_cur = self.mixers[p_idx][str(lid)].forward_from_hidden(
+                            h_cur, mix_group.hidden_slice(mix_h, lid)
+                        )
+                    else:
+                        m_in = s_prev if is_core_exit else prev_taps[lid]
+                        if not is_core_exit and p < T - 1:
+                            next_taps[lid] = h_cur
+                        h_cur = self.mixers[p_idx][str(lid)](h_cur, m_in)
                 h_cur = layer_runner(pass_layers[offset], h_cur, lid)
 
             prev_taps = next_taps
@@ -1038,13 +1075,19 @@ def _define_vllm_classes():
                 h_cur = ctrl.entries[p_idx](anchor_h, s_prev)
                 next_taps: Dict[int, torch.Tensor] = {}
                 pass_layers = ctrl.extra_pass_layers[p_idx]
+                mix_group, mix_h = ctrl.pass_mixer_hidden(p_idx, s_prev)
                 for offset in range(ce - cs):
                     lid = cs + offset
                     if lid in mixer_set:
-                        m_in = s_prev if is_core_exit else prev_taps[lid]
-                        if not is_core_exit and p < T - 1:
-                            next_taps[lid] = h_cur
-                        h_cur = ctrl.mixers[p_idx][str(lid)](h_cur, m_in)
+                        if mix_group is not None:
+                            h_cur = ctrl.mixers[p_idx][str(lid)].forward_from_hidden(
+                                h_cur, mix_group.hidden_slice(mix_h, lid)
+                            )
+                        else:
+                            m_in = s_prev if is_core_exit else prev_taps[lid]
+                            if not is_core_exit and p < T - 1:
+                                next_taps[lid] = h_cur
+                            h_cur = ctrl.mixers[p_idx][str(lid)](h_cur, m_in)
                     h_cur, bo_p, inj_p = _call_layer_deferred(
                         pass_layers[offset], h_cur, None, None, positions, None, None, None
                     )
