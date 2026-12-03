@@ -33,6 +33,7 @@ from .layers import (
     SlicedLoRALinear,
     SlicedTopKRouter,
     fold_lora_pair_tp,
+    merge_lora_slices_into_linear_,
     env_flag,
     rms_match_fp32,
 )
@@ -71,6 +72,11 @@ class VllmLoopNextRuntimeConfig:
     fused_mixers: bool = True  # VLLM_LOOPED_FUSED_MIXERS
     fused_entry: bool = True  # VLLM_LOOPED_FUSED_ENTRY
     stacked_lora: bool = True  # VLLM_LOOPED_STACKED_LORA
+    # Merge the coda (post-loop) LoRAs + router LoRA into the base bf16 weights at load time. Coda layers are
+    # not shared with any other pass, so this is exact up to one bf16 rounding of the merged weight. Costs:
+    # the adapter can no longer be hot-reloaded in place (`reload_loop_adapter_inplace` raises). Off by default
+    # for direct controller users (RLVR hot reload); `resolve_vllm_loop_config` turns it on for vLLM serving.
+    merge_coda_lora: bool = False  # VLLM_LOOPED_MERGE_CODA_LORA (serving default: on)
 
     @property
     def max_trained_slot(self) -> int:
@@ -305,6 +311,7 @@ def resolve_vllm_loop_config(hf_cfg) -> VllmLoopNextRuntimeConfig:
         fused_mixers=env_flag("VLLM_LOOPED_FUSED_MIXERS", True),
         fused_entry=env_flag("VLLM_LOOPED_FUSED_ENTRY", True),
         stacked_lora=env_flag("VLLM_LOOPED_STACKED_LORA", True),
+        merge_coda_lora=env_flag("VLLM_LOOPED_MERGE_CODA_LORA", True),
     )
 
 
@@ -377,8 +384,13 @@ def attach_or_update_qwen4_layer_loras(
     dtype: torch.dtype,
     device: torch.device,
     text_cfg,
+    merge_into_base: bool = False,
 ) -> int:
-    """Attach or in-place update pre-folded `SlicedLoRALinear`s on either fused vLLM or split projections."""
+    """Attach or in-place update pre-folded `SlicedLoRALinear`s on either fused vLLM or split projections.
+
+    With `merge_into_base=True` (only for layers whose weights no other pass shares, i.e. the coda), the
+    deltas are added into unquantized base weights instead; quantized projections still get a wrapper.
+    """
     attached = 0
     pfx = f"layers.{layer_idx}"
     is_row_tp = tp_size > 1
@@ -406,6 +418,8 @@ def attach_or_update_qwen4_layer_loras(
         cur = getattr(parent, attr)
         if isinstance(cur, SlicedLoRALinear):
             cur.update_slices_(slices)
+        elif merge_into_base and merge_lora_slices_into_linear_(cur, slices):
+            pass
         else:
             setattr(
                 parent,
@@ -527,6 +541,13 @@ def attach_or_update_qwen4_layer_loras(
         cur_gate = layer.mlp.gate
         if isinstance(cur_gate, SlicedTopKRouter):
             cur_gate.lora_linear.update_slices_(r_slices)
+            attached += 1
+        elif merge_into_base and merge_lora_slices_into_linear_(cur_gate, r_slices):
+            # Router weight now carries the LoRA: the fused shared-expert gate can stay on. Drop any cached
+            # `cat([gate.weight, shared_expert_gate.weight])` so it is rebuilt from the merged weight.
+            exp = getattr(layer.mlp, "experts", None)
+            if exp is not None and getattr(exp, "_combined_gate_weight", None) is not None:
+                exp._combined_gate_weight = None
             attached += 1
         elif hasattr(cur_gate, "top_k") and hasattr(cur_gate, "norm_topk_prob"):
             lin = nn.Linear(
@@ -653,6 +674,12 @@ class LoopedQwen4ExpController(nn.Module):
         cd_omega: Optional[float] = None,
     ) -> int:
         """Hot-swap or RLVR-sync `168 MB` loop adapter in `<5 ms` via fixed-address `.copy_()`."""
+        if getattr(self, "_coda_merged", False):
+            raise RuntimeError(
+                "The coda LoRAs were merged into the base weights at load time (VLLM_LOOPED_MERGE_CODA_LORA=1), "
+                "so the loop adapter cannot be reloaded in place. Restart with VLLM_LOOPED_MERGE_CODA_LORA=0 "
+                "to use reload_loop_adapter_inplace()."
+            )
         if num_passes is not None:
             self.rcfg.num_passes = int(num_passes)
         if cd_omega is not None:
@@ -730,6 +757,7 @@ class LoopedQwen4ExpController(nn.Module):
 
         coda_end = min(len(self.base_layers), self.rcfg.core_end + self.rcfg.coda_lora_layers)
         if (T > 1 or self.rcfg.control_t1) and (self.rcfg.coda_lora_rank > 0 or self.rcfg.coda_gate_lora_rank > 0):
+            merge = bool(self.rcfg.merge_coda_lora)
             for lid in range(self.rcfg.core_end, coda_end):
                 total_attached += attach_or_update_qwen4_layer_loras(
                     self.base_layers[lid],
@@ -743,7 +771,9 @@ class LoopedQwen4ExpController(nn.Module):
                     dtype=self.dtype,
                     device=self.device,
                     text_cfg=self.text_cfg,
+                    merge_into_base=merge,
                 )
+            self._coda_merged = merge and coda_end > self.rcfg.core_end
 
         return total_attached
 
